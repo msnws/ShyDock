@@ -14,7 +14,8 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    # Intel runner: the arm64 pool is often out of capacity. It still builds both slices.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
