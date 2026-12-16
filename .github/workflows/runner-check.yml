@@ -1,0 +1,10 @@
+# Temporary: checks that hosted runners pick up jobs for this repo.
+name: Runner check
+on:
+  push:
+    branches: [claude/release-build]
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Linux runner OK"
