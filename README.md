@@ -34,13 +34,11 @@ Quitting ShyDock restores the auto-hide setting you had before it started.
 - It lists the normal on-screen windows with `CGWindowListCopyWindowInfo` and
   checks whether any of them overlap the Dock. That needs no Screen Recording
   permission, since it only reads window bounds and owners.
-- It checks at three speeds: 5 times a second when you're idle, 20 while the
-  pointer moves or anything changes, and every display frame (120 Hz) while
-  the mouse button is down or a window is moving. It also checks right away on
-  app switches and Space changes. Idle, that's about 0.5% of one core.
-- **Hiding** happens the moment a window touches the Dock. A window moving
-  toward the Dock hides it about 60 ms early, judging from its speed, so the
-  Dock is already sliding away when the window arrives.
+- It checks at three speeds: 5 times a second when you're idle, 20 while you
+  move the pointer, click, or anything changes, and every display frame
+  (120 Hz) while a window is moving near the Dock. It also checks right away
+  on app switches and Space changes. Idle, that's about 0.5% of one core.
+- **Hiding** happens the moment a window touches the Dock.
 - **Showing** happens the moment the area is clear and windows have stopped
   moving, or right away when a window is moving clearly away from the Dock. A
   window that's fading out (macOS's close animation) already counts as gone.
@@ -60,14 +58,14 @@ Tools/measure.sh 5
 This runs the built app with logging, moves a test window onto and off the
 Dock in four ways (gliding in, gliding out, jumping in, closing), and prints how
 long ShyDock took to react to each. Your Dock slides in and out while it runs.
-Latest results (a negative number means the Dock hid before the window reached it):
+Latest results (median of 5 runs):
 
-| Scenario | Before | Now |
+| Scenario | First version | Now |
 |---|---|---|
-| Window glides onto the Dock (hide) | 57 ms | −89 ms |
-| Window jumps onto the Dock (hide) | 62 ms | 17 ms |
-| Window glides off the Dock (show) | 329 ms | 47 ms |
-| Window closes (show) | 478 ms | 21 ms |
+| Window glides onto the Dock (hide) | 57 ms | 11 ms |
+| Window jumps onto the Dock (hide) | 62 ms | 30 ms |
+| Window glides off the Dock (show) | 329 ms | 27 ms |
+| Window closes (show) | 478 ms | 34 ms |
 
 Running the app with `SHYDOCK_DEBUG=1` (or `./build.sh run`) logs each hide
 and show, the checking speed, and how long checks take.

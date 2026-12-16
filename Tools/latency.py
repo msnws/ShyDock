@@ -6,7 +6,7 @@ usage: latency.py <testwindow.log> <shydock.log>
 Hide latency: from the first frame where the test window overlaps the Dock to
 ShyDock hiding it. Show latency: from the frame where the window stops
 overlapping (or closes) to ShyDock showing the Dock. A negative hide latency
-means ShyDock hid the Dock before the window reached it (predictive hide).
+means ShyDock hid the Dock before the window reached it.
 """
 import re
 import statistics
