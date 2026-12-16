@@ -3,13 +3,14 @@
 #   ./build.sh           build
 #   ./build.sh run       build, then run it in this terminal with debug logging
 #   ./build.sh install   build, then copy it to /Applications (or ~/Applications)
+# ARCHS="arm64 x86_64" ./build.sh  builds a universal binary (default: this Mac's arch)
 set -euo pipefail
 cd "${0:A:h}"
 
 APP=build/ShyDock.app
-ARCH=$(uname -m)
+ARCH_LIST=(${=ARCHS:-$(uname -m)})
 SDK=$(xcrun --show-sdk-path)
-FLAGS=(-O -swift-version 5 -target "$ARCH-apple-macos13.0" -sdk "$SDK")
+FLAGS=(-O -swift-version 5 -sdk "$SDK")
 
 # Some Command Line Tools installs leave a stale usr/include/swift/module.modulemap
 # beside bridging.modulemap, and every Swift build then fails with
@@ -29,7 +30,13 @@ fi
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
-swiftc "${FLAGS[@]}" Sources/*.swift -o "$APP/Contents/MacOS/ShyDock"
+SLICES=()
+for ARCH in $ARCH_LIST; do
+  swiftc "${FLAGS[@]}" -target "$ARCH-apple-macos13.0" Sources/*.swift -o "build/ShyDock-$ARCH"
+  SLICES+=("build/ShyDock-$ARCH")
+done
+lipo -create "${SLICES[@]}" -output "$APP/Contents/MacOS/ShyDock"
+rm -f "${SLICES[@]}"
 
 # Sign with a real identity if there is one (Accessibility permission then
 # survives rebuilds); otherwise ad-hoc.

@@ -5,6 +5,23 @@ visible until a window overlaps it, slides away while it's covered, and comes
 back once nothing covers it. You can still reveal it by pushing the pointer to
 its edge while it's hidden.
 
+## Install a prebuilt copy
+
+Download `ShyDock.zip` from the [Releases page](https://github.com/msnws/ShyDock/releases),
+unzip it, and move `ShyDock.app` to Applications. It runs on Apple Silicon and
+Intel Macs with macOS 13 or later.
+
+The build is not notarized, so macOS blocks it the first time. Try to open it,
+then go to System Settings → Privacy & Security and click **Open Anyway**. Or,
+in Terminal:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/ShyDock.app
+```
+
+To publish a new build, push a tag (`git tag v0.2.0 && git push origin v0.2.0`),
+or run the **Release** workflow from the Actions tab.
+
 ## Build and run
 
 ```bash
