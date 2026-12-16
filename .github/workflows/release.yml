@@ -1,11 +1,12 @@
 # Builds ShyDock.app on a GitHub-hosted Mac and attaches it to a Release.
-# Push a tag like v0.1.0 to publish that version, or run it by hand from the
-# Actions tab (that publishes as "latest-build").
+# Push a tag like v0.1.0 to publish that version. A push to the release-build
+# branch, or a manual run from the Actions tab, publishes as "latest-build".
 name: Release
 
 on:
   push:
     tags: ["v*"]
+    branches: [claude/release-build]
   workflow_dispatch:
 
 permissions:
