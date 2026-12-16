@@ -17,6 +17,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        replaceOlderCopies()
+
         // If ShyDock was quit uncleanly last time, the saved value is the real
         // preference; the Dock's current state may be one ShyDock left behind.
         if let saved = defaults.object(forKey: "originalAutohide") as? Bool {
@@ -40,6 +42,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         if enabled { intellihide.start() }
         updateIcon()
+    }
+
+    /// Two copies would fight over the Dock. The newest one wins (handy when
+    /// running a fresh build), so ask any older copy to quit, which puts the
+    /// Dock back to the user's setting, and wait for it before starting.
+    private func replaceOlderCopies() {
+        guard let id = Bundle.main.bundleIdentifier else { return }
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: id)
+            .filter { $0 != NSRunningApplication.current }
+        guard !others.isEmpty else { return }
+        others.forEach { $0.terminate() }
+        let deadline = Date().addingTimeInterval(3)
+        while others.contains(where: { !$0.isTerminated }), Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {

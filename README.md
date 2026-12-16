@@ -28,6 +28,7 @@ while ShyDock has hidden it. From its menu you can:
 - **Open at Login**
 
 Quitting ShyDock restores the auto-hide setting you had before it started.
+Starting a second copy (say, a fresh build) quits the first one.
 
 ## How it works
 
@@ -52,9 +53,14 @@ Quitting ShyDock restores the auto-hide setting you had before it started.
     hides while the animation is still running. macOS then re-fills tiled
     windows out to the screen edge by itself. A window it doesn't re-fill
     (classic Zoom in many apps) gets stretched there through Accessibility.
-  - When you drag a window's edge toward the Dock and the pointer goes past
-    the point where macOS holds the edge back, the Dock hides so the edge can
-    keep going.
+  - Resizing: an app reads the strip once, on the first movement of an edge
+    drag, and holds the edge to it for the rest of that drag, so hiding the
+    Dock mid-drag is too late. Instead the Dock hides the moment you press on
+    a window's Dock-facing edge (when that edge is within 400 points of the
+    Dock), a few milliseconds before that first movement, and stays hidden
+    until you let go. If a very fast grab ever beats it, the Dock hides when
+    the pointer pushes past the held edge and stays hidden after you let go,
+    so the next drag goes through.
 - It hides and shows the Dock by switching auto-hide with the Dock's own
   `CoreDockSetAutoHideEnabled` (private, the same call System Settings makes),
   so you get the normal slide animation with no Dock restart. If that call
