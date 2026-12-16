@@ -2,6 +2,19 @@ import AppKit
 
 /// Watches on-screen windows and hides the Dock while one of them covers it,
 /// showing it again once nothing does: Ubuntu Dock's "intellihide".
+///
+/// To feel instant without burning battery it checks at three speeds, and
+/// right away on app and Space changes:
+/// - **Quiet**: 5 times a second when nothing has happened for a few seconds.
+/// - **Active**: 20 times a second while the pointer moves or anything changes.
+/// - **Fast**: every display frame (120 Hz) while the mouse button is down or
+///   any window is moving, and briefly after either stops.
+///
+/// It hides the moment a window touches the Dock, or is about to, judging from
+/// how fast the window is moving. It shows the moment the Dock's area is clear
+/// and windows have stopped moving. While a window is still moving, it waits
+/// until the area has been clear for a short moment, so dragging along the
+/// Dock's edge doesn't make it flicker.
 final class Intellihide {
     enum Mode: String, CaseIterable {
         case allWindows
@@ -17,32 +30,87 @@ final class Intellihide {
 
     var mode: Mode = .allWindows { didSet { tick() } }
 
-    /// How long the Dock's area must stay clear before the Dock comes back.
-    /// Stops it bouncing while a window is dragged along its edge.
-    var showDelay: TimeInterval = 0.25
-
     private(set) var isRunning = false
     private(set) var dockFrame: CGRect?
     private(set) var overlappingApps: [String] = []
     var onChange: (() -> Void)?
 
+    // Timing. All in seconds.
+    private let quietInterval = 0.2
+    private let activeInterval = 0.05
+    /// How long the active speed lasts after the last sign of activity.
+    private let activeLinger = 3.0
+    private let fastInterval = 1.0 / 120
+    /// How long fast checking continues after the last motion or mouse event.
+    private let fastLinger = 0.6
+    /// While windows are moving, how long the Dock's area must stay clear
+    /// before the Dock comes back.
+    private let movingShowDelay = 0.15
+    /// Windows count as settled once none has moved for this long.
+    private let settleTime = 0.05
+    /// How far ahead to project a moving window when deciding to hide: about
+    /// the time the Dock takes to start sliding, so it's already on its way
+    /// when the window arrives.
+    private let lookahead = 0.06
+    /// Slower than this (points per second) and a window isn't projected ahead.
+    private let minPredictSpeed: CGFloat = 300
+    /// A window moving within this distance of the Dock may still turn back,
+    /// unless it's clearly heading away.
+    private let nearDistance: CGFloat = 120
+    /// How far ahead to look when judging whether a window is heading away.
+    private let leavingLookahead = 0.15
+
     private var timer: Timer?
+    private var timerInterval: TimeInterval = 0
+    private var fastUntil = Date.distantPast
+    private var activeUntil = Date.distantPast
+    /// What ShyDock last set, so checks needn't ask the Dock every time.
+    private var hidden = false
+    private var lastHiddenRead = Date.distantPast
+    private var lastMotion = Date.distantPast
     private var clearSince: Date?
     private var lastToggle = Date.distantPast
     private var lastMeasure = Date.distantPast
+    private var mouseMonitor: Any?
+    private var tracked: [CGWindowID: Tracked] = [:]
+
+    private struct Tracked {
+        var bounds: CGRect
+        var time: TimeInterval
+        /// Velocity of each edge (minX, minY, maxX, maxY), points per second.
+        var velocity: (CGFloat, CGFloat, CGFloat, CGFloat) = (0, 0, 0, 0)
+        var lastMoved: TimeInterval
+        var alpha: Double
+        /// Fading out: macOS's close animation. Counts as already gone.
+        var closing = false
+    }
+
     private let ownPID = ProcessInfo.processInfo.processIdentifier
     private let debug = ProcessInfo.processInfo.environment["SHYDOCK_DEBUG"] != nil
 
     func start() {
         guard !isRunning else { return }
         isRunning = true
-        dockFrame = Dock.autohide ? Dock.estimatedFrame() : measuredFrame()
+        hidden = Dock.autohide
+        lastHiddenRead = Date()
+        dockFrame = hidden ? Dock.estimatedFrame() : measuredFrame()
         log("start: dock frame \(String(describing: dockFrame)), edge \(Dock.edge)")
 
-        let timer = Timer(timeInterval: 0.15, repeats: true) { [weak self] _ in self?.tick() }
-        timer.tolerance = 0.05
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
+        markActive()
+
+        // A mouse press anywhere may start a window drag: switch to fast
+        // checking before the window even moves. Watching mouse events from
+        // other apps needs no permission (unlike keyboard events).
+        mouseMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .mouseMoved, .scrollWheel]
+        ) { [weak self] event in
+            guard let self else { return }
+            switch event.type {
+            case .mouseMoved, .scrollWheel: self.markActive()
+            case .leftMouseUp: self.goFast(); self.tick()
+            default: self.goFast()
+            }
+        }
 
         let ws = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.activeSpaceDidChangeNotification,
@@ -63,26 +131,80 @@ final class Intellihide {
         isRunning = false
         timer?.invalidate()
         timer = nil
+        timerInterval = 0
+        if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
+        mouseMonitor = nil
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         NotificationCenter.default.removeObserver(self)
+        tracked = [:]
         overlappingApps = []
         onChange?()
     }
 
-    @objc private func somethingChanged() { tick() }
+    @objc private func somethingChanged() {
+        goFast()
+        tick()
+    }
 
     @objc private func screensChanged() {
         // The Dock may have moved or resized; forget the old frame.
-        dockFrame = Dock.autohide ? Dock.estimatedFrame() : measuredFrame()
+        dockFrame = hidden ? Dock.estimatedFrame() : measuredFrame()
         tick()
+    }
+
+    // MARK: - Scheduling
+
+    private func goFast() {
+        fastUntil = Date().addingTimeInterval(fastLinger)
+        activeUntil = Date().addingTimeInterval(activeLinger)
+        schedule(fastInterval)
+    }
+
+    /// Called on every pointer move: cheap unless it changes the speed
+    /// (`schedule` does nothing when the interval is unchanged).
+    private func markActive() {
+        activeUntil = Date().addingTimeInterval(activeLinger)
+        if timerInterval != fastInterval { schedule(activeInterval) }
+    }
+
+    private func schedule(_ interval: TimeInterval) {
+        guard interval != timerInterval else { return }
+        timer?.invalidate()
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.tick() }
+        timer.tolerance = interval == fastInterval ? 0 : 0.01
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+        timerInterval = interval
+        log(interval == fastInterval ? "fast" : interval == activeInterval ? "active" : "quiet")
     }
 
     // MARK: - Loop
 
+    private var statTime: TimeInterval = 0
+    private var statTicks = 0
+    private var statStart = Date()
+
     private func tick() {
         guard isRunning else { return }
+        guard debug else { return tickBody() }
+        let t = CFAbsoluteTimeGetCurrent()
+        tickBody()
+        statTime += CFAbsoluteTimeGetCurrent() - t
+        statTicks += 1
+        if Date().timeIntervalSince(statStart) > 5 {
+            log(String(format: "stats: %d checks in 5s, %.3f ms each, busy %.2f%% of the time",
+                       statTicks, statTime / Double(statTicks) * 1000, statTime / 5 * 100))
+            statTime = 0; statTicks = 0; statStart = Date()
+        }
+    }
+
+    private func tickBody() {
         let now = Date()
-        let hidden = Dock.autohide
+        // Pick up auto-hide changes made outside ShyDock (System Settings).
+        if now.timeIntervalSince(lastHiddenRead) > 1 {
+            hidden = Dock.autohide
+            lastHiddenRead = now
+        }
 
         // Track the Dock's real size while it's visible and settled (it grows
         // and shrinks as apps open and close).
@@ -96,30 +218,55 @@ final class Intellihide {
         if dockFrame == nil { dockFrame = Dock.estimatedFrame() }
         guard let dockFrame else { return }
 
-        let covering = coveringApps(of: dockFrame)
-        if covering != overlappingApps {
-            overlappingApps = covering
+        let scan = scanWindows(against: dockFrame, at: now.timeIntervalSinceReferenceDate)
+        if scan.anyMoved {
+            lastMotion = now
+            goFast()
+        }
+        if NSEvent.pressedMouseButtons & 1 != 0 { goFast() }
+        if timerInterval == fastInterval, now > fastUntil {
+            schedule(now < activeUntil ? activeInterval : quietInterval)
+        } else if timerInterval == activeInterval, now > activeUntil {
+            schedule(quietInterval)
+        }
+
+        if scan.covering != overlappingApps {
+            overlappingApps = scan.covering
             onChange?()
         }
 
         let sinceToggle = now.timeIntervalSince(lastToggle)
-        if !covering.isEmpty {
+        if !scan.covering.isEmpty || !scan.approaching.isEmpty {
             clearSince = nil
-            if !hidden, sinceToggle > 0.2 {
-                log("hide (covered by \(covering.joined(separator: ", ")))")
+            if !hidden, sinceToggle > 0.05 {
+                if scan.covering.isEmpty {
+                    log("hide (predicted: \(scan.approaching.joined(separator: ", ")) approaching)")
+                } else {
+                    log("hide (covered by \(scan.covering.joined(separator: ", ")))")
+                }
                 setHidden(true, at: now)
             }
-        } else {
-            if clearSince == nil { clearSince = now }
-            if hidden, now.timeIntervalSince(clearSince!) >= showDelay, sinceToggle > 0.2 {
-                log("show")
-                setHidden(false, at: now)
-            }
+            return
+        }
+
+        if clearSince == nil { clearSince = now }
+        guard hidden, sinceToggle > 0.05 else { return }
+        // Show at once when nothing is moving, or the only motion is a window
+        // heading away from the Dock. Slow motion near the Dock might turn
+        // back, so that waits until the area has been clear a moment.
+        let settled = now.timeIntervalSince(lastMotion) >= settleTime
+        let clearLongEnough = now.timeIntervalSince(clearSince!) >= movingShowDelay
+        if settled || !scan.lingering || clearLongEnough {
+            log("show")
+            setHidden(false, at: now)
         }
     }
 
     private func setHidden(_ hidden: Bool, at now: Date) {
         Dock.autohide = hidden
+        self.hidden = hidden
+        lastHiddenRead = now
+        activeUntil = now.addingTimeInterval(activeLinger)
         lastToggle = now
         onChange?()
     }
@@ -129,40 +276,121 @@ final class Intellihide {
         return Dock.normalized(raw, edge: Dock.edge) ?? dockFrame ?? Dock.estimatedFrame()
     }
 
-    /// Names of the apps with a normal window over `area` on the current Space.
-    private func coveringApps(of area: CGRect) -> [String] {
+    // MARK: - Windows
+
+    private struct Scan {
+        /// Apps with a window over the Dock's area right now.
+        var covering: [String] = []
+        /// Apps with a window moving fast enough to reach it within `lookahead`.
+        var approaching: [String] = []
+        var anyMoved = false
+        /// A window is moving near the Dock and not clearly heading away.
+        var lingering = false
+    }
+
+    /// One pass over the normal windows on the current Space: which cover
+    /// `area`, which are about to, and whether any moved since the last pass.
+    private func scanWindows(against area: CGRect, at time: TimeInterval) -> Scan {
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let infos = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
-            return []
+            return Scan()
         }
         let focusedPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
 
-        var names: [String] = []
+        var scan = Scan()
+        var seen: [CGWindowID: Tracked] = [:]
         for info in infos {
             // Layer 0 is ordinary app windows; menus, panels, the menu bar,
             // the Dock itself and overlays live on other layers.
             guard (info[kCGWindowLayer as String] as? Int) == 0,
+                  let id = info[kCGWindowNumber as String] as? CGWindowID,
                   let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid != ownPID,
-                  (info[kCGWindowAlpha as String] as? Double ?? 1) > 0.01,
                   let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: boundsDict),
                   bounds.width >= 40, bounds.height >= 40
             else { continue }
             let owner = info[kCGWindowOwnerName as String] as? String ?? "?"
             if owner == "Dock" || owner == "Window Server" { continue }
+
+            let alpha = info[kCGWindowAlpha as String] as? Double ?? 1
+            let entry = track(id: id, bounds: bounds, alpha: alpha, at: time)
+            seen[id] = entry
+            if entry.closing || alpha <= 0.01 { continue }
+            if entry.lastMoved == time { scan.anyMoved = true }
+
             if mode == .focusedApp, pid != focusedPID { continue }
 
             let overlap = bounds.intersection(area)
-            if overlap.width >= 1, overlap.height >= 1, !names.contains(owner) {
-                names.append(owner)
+            if overlap.width >= 1, overlap.height >= 1 {
+                if !scan.covering.contains(owner) { scan.covering.append(owner) }
+            } else if let ahead = projected(entry, at: time, by: lookahead), ahead.intersects(area) {
+                if !scan.approaching.contains(owner) { scan.approaching.append(owner) }
+            } else if time - entry.lastMoved <= settleTime, gap(bounds, area) < nearDistance {
+                let leaving = projected(entry, at: time, by: leavingLookahead).map {
+                    !$0.intersects(area) && gap($0, area) > gap(bounds, area)
+                } ?? false
+                if !leaving { scan.lingering = true }
             }
         }
-        return names
+        tracked = seen
+        return scan
+    }
+
+    /// Updates a window's tracked bounds and smoothed edge velocities.
+    private func track(id: CGWindowID, bounds: CGRect, alpha: Double, at time: TimeInterval) -> Tracked {
+        guard var entry = tracked[id] else {
+            // New on screen (opened, unhidden, or arrived from another
+            // Space): not motion, just a new window.
+            return Tracked(bounds: bounds, time: time, lastMoved: -.infinity, alpha: alpha)
+        }
+        // Opacity falling means the window is closing; rising back to fully
+        // opaque means it wasn't after all.
+        if alpha < entry.alpha - 0.005 { entry.closing = true }
+        else if alpha >= 0.999 { entry.closing = false }
+        entry.alpha = alpha
+        let dt = time - entry.time
+        if bounds != entry.bounds, dt > 0.001 {
+            let old = entry.bounds
+            let v = (CGFloat((bounds.minX - old.minX) / dt), CGFloat((bounds.minY - old.minY) / dt),
+                     CGFloat((bounds.maxX - old.maxX) / dt), CGFloat((bounds.maxY - old.maxY) / dt))
+            // Two scans can land within one window-server frame, so a single
+            // sample is noisy: blend it with the last one.
+            entry.velocity = ((v.0 + entry.velocity.0) / 2, (v.1 + entry.velocity.1) / 2,
+                              (v.2 + entry.velocity.2) / 2, (v.3 + entry.velocity.3) / 2)
+            entry.lastMoved = time
+        } else if time - entry.lastMoved > settleTime {
+            entry.velocity = (0, 0, 0, 0)
+        }
+        entry.bounds = bounds
+        entry.time = time
+        return entry
+    }
+
+    /// Where a moving window will be `ahead` seconds from now, or nil if it
+    /// isn't moving fast enough to bother.
+    private func projected(_ entry: Tracked, at time: TimeInterval, by ahead: TimeInterval) -> CGRect? {
+        let v = entry.velocity
+        guard time - entry.lastMoved <= settleTime,
+              max(abs(v.0), abs(v.1), abs(v.2), abs(v.3)) >= minPredictSpeed
+        else { return nil }
+        let b = entry.bounds
+        let t = CGFloat(ahead)
+        let minX = b.minX + v.0 * t, minY = b.minY + v.1 * t
+        let maxX = b.maxX + v.2 * t, maxY = b.maxY + v.3 * t
+        guard maxX > minX, maxY > minY else { return nil }
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+    }
+
+    /// Distance between two rects; 0 when they touch or overlap.
+    private func gap(_ a: CGRect, _ b: CGRect) -> CGFloat {
+        let dx = max(0, max(a.minX - b.maxX, b.minX - a.maxX))
+        let dy = max(0, max(a.minY - b.maxY, b.minY - a.maxY))
+        return (dx * dx + dy * dy).squareRoot()
     }
 
     private func log(_ message: @autoclosure () -> String) {
         guard debug else { return }
-        let stamp = String(format: "%.2f", Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 1000))
+        let stamp = String(format: "%.4f", Date().timeIntervalSince1970)
         print("[ShyDock \(stamp)] \(message())")
         fflush(stdout)
     }
