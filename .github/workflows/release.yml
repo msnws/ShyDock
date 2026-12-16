@@ -17,7 +17,7 @@ jobs:
     # Intel runner: the arm64 pool is often out of capacity. It still builds both slices.
     runs-on: macos-15-intel
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Build universal app (Apple Silicon + Intel)
         run: ARCHS="arm64 x86_64" ./build.sh
