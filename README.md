@@ -44,6 +44,17 @@ Quitting ShyDock restores the auto-hide setting you had before it started.
   window that's fading out (macOS's close animation) already counts as gone.
   Only slow movement near the Dock waits for the area to stay clear for
   150 ms, so dragging along its edge doesn't make it flicker.
+- **Fill, Zoom, tiling and edge-resizing** go past the Dock. While the Dock
+  is shown, macOS keeps a strip clear for it, and all of these stop at that
+  strip, so the window ends up pressed against the Dock without covering it.
+  ShyDock treats that as covering:
+  - When macOS fills, zooms or tiles a window against the strip, the Dock
+    hides while the animation is still running. macOS then re-fills tiled
+    windows out to the screen edge by itself. A window it doesn't re-fill
+    (classic Zoom in many apps) gets stretched there through Accessibility.
+  - When you drag a window's edge toward the Dock and the pointer goes past
+    the point where macOS holds the edge back, the Dock hides so the edge can
+    keep going.
 - It hides and shows the Dock by switching auto-hide with the Dock's own
   `CoreDockSetAutoHideEnabled` (private, the same call System Settings makes),
   so you get the normal slide animation with no Dock restart. If that call
@@ -77,6 +88,11 @@ Dock reserves as the Dock. A window near that edge hides it even if it's beyond
 the end of a short Dock. With Accessibility allowed, ShyDock reads the Dock's
 real frame and hides only when a window actually overlaps it. It re-measures
 whenever the Dock is visible, so it keeps up as apps are added or removed.
+Accessibility also lets it stretch a zoomed window past the Dock.
+
+When you run ShyDock from a terminal (`./build.sh run`), macOS checks the
+terminal's Accessibility permission, not ShyDock's. Opened as an app, ShyDock
+needs its own.
 
 The build is signed ad-hoc unless you have an Apple Development or Developer ID
 certificate (or set `SIGN_IDENTITY`). With ad-hoc signing macOS treats each

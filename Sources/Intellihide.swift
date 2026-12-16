@@ -15,6 +15,15 @@ import AppKit
 /// Dock's area is clear and windows have stopped moving, or right away when the
 /// window is clearly heading away. Slow motion near the Dock waits until the
 /// area has been clear a moment, so dragging along its edge doesn't flicker.
+///
+/// While the Dock is shown, macOS keeps a strip clear for it: Fill, Zoom,
+/// tiling and edge-resizing all stop at that strip, so a window ends up
+/// pressed against the Dock without ever covering it. ShyDock treats that as
+/// covering when it's deliberate. A window macOS is resizing against the strip
+/// hides the Dock; macOS then re-fills tiled windows out to the screen edge by
+/// itself, and anything it doesn't (classic Zoom) is stretched there through
+/// Accessibility. Dragging a window's edge into the strip hides the Dock so the
+/// edge can keep going.
 final class Intellihide {
     enum Mode: String, CaseIterable {
         case allWindows
@@ -72,6 +81,9 @@ final class Intellihide {
     private var lastMeasure = Date.distantPast
     private var mouseMonitor: Any?
     private var screenFrames: [CGRect] = []
+    /// The strip macOS reserves for the visible Dock, measured while shown.
+    private var reserve: Dock.Reserve?
+    private var mouseDownAt: TimeInterval = -.infinity
     private var tracked: [CGWindowID: Tracked] = [:]
 
     private struct Tracked {
@@ -83,6 +95,16 @@ final class Intellihide {
         var alpha: Double
         /// Fading out: macOS's close animation. Counts as already gone.
         var closing = false
+        var lastResized: TimeInterval = -.infinity
+        /// Last resize made with the mouse button up: Fill, Zoom, tiling.
+        var lastProgrammaticResize: TimeInterval = -.infinity
+        var handledResize: TimeInterval = -.infinity
+        /// Pressed against the Dock's strip on purpose: counts as covering
+        /// until the window pulls away from it.
+        var claimsDock = false
+        /// When to check whether macOS re-filled the window after the Dock
+        /// hid, and stretch it if not.
+        var stretchCheckAt: TimeInterval?
     }
 
     private let ownPID = ProcessInfo.processInfo.processIdentifier
@@ -94,6 +116,7 @@ final class Intellihide {
         hidden = Dock.autohide
         lastHiddenRead = Date()
         screenFrames = NSScreen.screens.map(\.frame)
+        if !hidden { reserve = Dock.reserve() }
         dockFrame = hidden ? Dock.estimatedFrame() : measuredFrame()
         log("start: dock frame \(String(describing: dockFrame)), edge \(Dock.edge)")
 
@@ -106,6 +129,7 @@ final class Intellihide {
             matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .mouseMoved, .scrollWheel]
         ) { [weak self] event in
             guard let self else { return }
+            if event.type == .leftMouseDown { self.mouseDownAt = Date().timeIntervalSinceReferenceDate }
             self.markActive()
             if event.type == .leftMouseUp { self.tick() }
         }
@@ -220,11 +244,16 @@ final class Intellihide {
                 log("dock frame \(frame)")
                 dockFrame = frame
             }
+            reserve = Dock.reserve()
         }
         if dockFrame == nil { dockFrame = Dock.estimatedFrame() }
         guard let dockFrame else { return }
 
         let scan = scanWindows(against: dockFrame, at: now.timeIntervalSinceReferenceDate)
+        for s in scan.stretch {
+            let ok = WindowMover.setFrame(pid: s.pid, from: s.from, to: s.to)
+            log("stretch \(s.owner) past the Dock: \(ok ? "done" : "not possible (needs Accessibility)")")
+        }
         if scan.anyMoved {
             lastMotion = now
             if scan.movingNear { goFast() } else { markActive() }
@@ -285,6 +314,9 @@ final class Intellihide {
         var anyMoved = false
         /// A window is moving close enough to the Dock to need fast checking.
         var movingNear = false
+        /// Windows macOS just filled or zoomed against the Dock's strip, to
+        /// stretch out to the screen edge.
+        var stretch: [(pid: pid_t, owner: String, from: CGRect, to: CGRect)] = []
         /// A window is moving near the Dock and not clearly heading away.
         var lingering = false
     }
@@ -297,6 +329,12 @@ final class Intellihide {
             return Scan()
         }
         let focusedPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let mouseDown = NSEvent.pressedMouseButtons & 1 != 0
+        let mouse: CGPoint = {
+            let m = NSEvent.mouseLocation
+            return CGPoint(x: m.x, y: (NSScreen.screens.first?.frame.height ?? 0) - m.y)
+        }()
+        let reserve = hidden ? nil : self.reserve
 
         var scan = Scan()
         var seen: [CGWindowID: Tracked] = [:]
@@ -314,8 +352,8 @@ final class Intellihide {
             if owner == "Dock" || owner == "Window Server" { continue }
 
             let alpha = info[kCGWindowAlpha as String] as? Double ?? 1
-            let entry = track(id: id, bounds: bounds, alpha: alpha, at: time)
-            seen[id] = entry
+            var entry = track(id: id, bounds: bounds, alpha: alpha, mouseDown: mouseDown, at: time)
+            defer { seen[id] = entry }
             if entry.closing || alpha <= 0.01 { continue }
             if entry.lastMoved == time {
                 scan.anyMoved = true
@@ -324,10 +362,59 @@ final class Intellihide {
 
             if mode == .focusedApp, pid != focusedPID { continue }
 
+            // A while after the Dock hid for a filled window: if it's still
+            // stopped at the old strip, macOS didn't re-fill it, so stretch
+            // it. One that re-filled now reaches into the strip; one that's
+            // being restored has pulled away from it. Neither is touched.
+            if let at = entry.stretchCheckAt, time >= at {
+                entry.stretchCheckAt = nil
+                if entry.claimsDock, let r = self.reserve, (-10...3).contains(facingGap(bounds, r)) {
+                    scan.stretch.append((pid, owner, bounds, stretched(bounds, past: r)))
+                }
+            }
+
             let overlap = bounds.intersection(area)
             if overlap.width >= 1, overlap.height >= 1 {
                 if !scan.covering.contains(owner) { scan.covering.append(owner) }
-            } else if time - entry.lastMoved <= settleTime, gap(bounds, area) < nearDistance {
+                continue
+            }
+
+            if entry.claimsDock, let r = self.reserve {
+                if facingGap(bounds, r) <= 3 {
+                    if !scan.covering.contains(owner) { scan.covering.append(owner) }
+                    continue
+                }
+                entry.claimsDock = false
+            }
+
+            if let r = reserve, pressed(bounds, against: r, dock: area) {
+                // Filled, zoomed or tiled against the strip, by macOS rather
+                // than a drag. Act while the animation is still heading for the
+                // Dock, or once it settles; a window animating away from the
+                // strip (un-filling) passes through here and must not count.
+                if entry.lastProgrammaticResize > entry.handledResize,
+                   time - entry.lastProgrammaticResize < 2,
+                   time - entry.lastMoved >= 0.06 || facingSpeed(entry, r) > 50,
+                   touchesSide(bounds, of: r) {
+                    entry.handledResize = entry.lastProgrammaticResize
+                    entry.claimsDock = true
+                    entry.stretchCheckAt = time + 0.45
+                    log("pressed: \(owner) filled against the Dock \(bounds)")
+                }
+                // Edge dragged into the strip: the pointer has gone past the
+                // window's edge, which macOS is holding back.
+                else if mouseDown, entry.lastResized >= mouseDownAt,
+                        pointer(mouse, pushesPast: bounds, against: r) {
+                    entry.claimsDock = true
+                    log("pressed: \(owner) resized into the Dock \(bounds)")
+                }
+                if entry.claimsDock {
+                    if !scan.covering.contains(owner) { scan.covering.append(owner) }
+                    continue
+                }
+            }
+
+            if time - entry.lastMoved <= settleTime, gap(bounds, area) < nearDistance {
                 let leaving = projected(entry, at: time, by: leavingLookahead).map {
                     !$0.intersects(area) && gap($0, area) > gap(bounds, area)
                 } ?? false
@@ -339,7 +426,8 @@ final class Intellihide {
     }
 
     /// Updates a window's tracked bounds and smoothed edge velocities.
-    private func track(id: CGWindowID, bounds: CGRect, alpha: Double, at time: TimeInterval) -> Tracked {
+    private func track(id: CGWindowID, bounds: CGRect, alpha: Double, mouseDown: Bool,
+                       at time: TimeInterval) -> Tracked {
         guard var entry = tracked[id] else {
             // New on screen (opened, unhidden, or arrived from another
             // Space): not motion, just a new window.
@@ -360,6 +448,10 @@ final class Intellihide {
             entry.velocity = ((v.0 + entry.velocity.0) / 2, (v.1 + entry.velocity.1) / 2,
                               (v.2 + entry.velocity.2) / 2, (v.3 + entry.velocity.3) / 2)
             entry.lastMoved = time
+            if bounds.size != old.size {
+                entry.lastResized = time
+                if !mouseDown { entry.lastProgrammaticResize = time }
+            }
         } else if time - entry.lastMoved > settleTime {
             entry.velocity = (0, 0, 0, 0)
         }
@@ -381,6 +473,71 @@ final class Intellihide {
         let maxX = b.maxX + v.2 * t, maxY = b.maxY + v.3 * t
         guard maxX > minX, maxY > minY else { return nil }
         return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+    }
+
+    // MARK: - Pressed against the Dock's strip
+
+    /// How far a window's Dock-facing edge is from the strip's inner edge:
+    /// positive when clear of it, negative when it reaches into the strip.
+    private func facingGap(_ b: CGRect, _ r: Dock.Reserve) -> CGFloat {
+        switch r.edge {
+        case .left: return b.minX - r.boundary
+        case .right: return r.boundary - b.maxX
+        case .bottom: return r.boundary - b.maxY
+        }
+    }
+
+    /// How fast the window's Dock-facing edge moves toward the Dock (points
+    /// per second; negative when moving away).
+    private func facingSpeed(_ e: Tracked, _ r: Dock.Reserve) -> CGFloat {
+        switch r.edge {
+        case .left: return -e.velocity.0
+        case .right: return e.velocity.2
+        case .bottom: return e.velocity.3
+        }
+    }
+
+    /// The window's facing edge sits at the strip (macOS's Fill lands a few
+    /// points inside it), alongside the Dock.
+    private func pressed(_ b: CGRect, against r: Dock.Reserve, dock: CGRect) -> Bool {
+        guard r.screen.intersects(b), (-10...3).contains(facingGap(b, r)) else { return false }
+        switch r.edge {
+        case .left, .right: return b.minY < dock.maxY && b.maxY > dock.minY
+        case .bottom: return b.minX < dock.maxX && b.maxX > dock.minX
+        }
+    }
+
+    /// Also flush with a neighbouring side of the usable area, as Fill, Zoom
+    /// and tiles are; a window that merely ended up near the strip isn't.
+    private func touchesSide(_ b: CGRect, of r: Dock.Reserve) -> Bool {
+        let v = r.visible
+        switch r.edge {
+        case .left, .right: return min(abs(b.minY - v.minY), abs(b.maxY - v.maxY)) <= 4
+        case .bottom: return min(abs(b.minX - v.minX), abs(b.maxX - v.maxX)) <= 4
+        }
+    }
+
+    /// The window with its facing edge moved out to the screen edge.
+    private func stretched(_ b: CGRect, past r: Dock.Reserve) -> CGRect {
+        switch r.edge {
+        case .left: return CGRect(x: r.screen.minX, y: b.minY, width: b.maxX - r.screen.minX, height: b.height)
+        case .right: return CGRect(x: b.minX, y: b.minY, width: r.screen.maxX - b.minX, height: b.height)
+        case .bottom: return CGRect(x: b.minX, y: b.minY, width: b.width, height: r.screen.maxY - b.minY)
+        }
+    }
+
+    /// The pointer is in the strip, past the window's held-back edge and
+    /// level with the window.
+    private func pointer(_ m: CGPoint, pushesPast b: CGRect, against r: Dock.Reserve) -> Bool {
+        let slack: CGFloat = 40
+        switch r.edge {
+        case .left:
+            return m.x < r.boundary - 2 && m.x < b.minX - 2 && m.y > b.minY - slack && m.y < b.maxY + slack
+        case .right:
+            return m.x > r.boundary + 2 && m.x > b.maxX + 2 && m.y > b.minY - slack && m.y < b.maxY + slack
+        case .bottom:
+            return m.y > r.boundary + 2 && m.y > b.maxY + 2 && m.x > b.minX - slack && m.x < b.maxX + slack
+        }
     }
 
     /// Distance between two rects; 0 when they touch or overlap.

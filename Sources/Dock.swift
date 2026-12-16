@@ -139,18 +139,46 @@ enum Dock {
         return rect.intersection(screen)
     }
 
+    /// The strip macOS keeps clear for the visible Dock. Fill, Zoom, tiling
+    /// and edge-resizing all stop at its inner edge (`boundary`).
+    struct Reserve {
+        var edge: Edge
+        /// The Dock's screen and its usable area, in global top-left coordinates.
+        var screen: CGRect
+        var visible: CGRect
+        /// x of the strip's inner edge for a left or right Dock, y for a bottom one.
+        var boundary: CGFloat
+    }
+
+    /// Only meaningful while the Dock is shown (auto-hide off); nil when no
+    /// screen reserves space for it.
+    static func reserve() -> Reserve? {
+        let edge = self.edge
+        guard let screen = NSScreen.screens.first(where: { reservesSpace($0, edge: edge) }) else { return nil }
+        let full = toGlobalTopLeft(screen.frame)
+        let visible = toGlobalTopLeft(screen.visibleFrame)
+        let boundary: CGFloat
+        switch edge {
+        case .left: boundary = visible.minX
+        case .right: boundary = visible.maxX
+        case .bottom: boundary = visible.maxY
+        }
+        return Reserve(edge: edge, screen: full, visible: visible, boundary: boundary)
+    }
+
+    private static func reservesSpace(_ screen: NSScreen, edge: Edge) -> Bool {
+        let f = screen.frame, v = screen.visibleFrame
+        switch edge {
+        case .bottom: return v.minY - f.minY > 8
+        case .left: return v.minX - f.minX > 8
+        case .right: return f.maxX - v.maxX > 8
+        }
+    }
+
     /// The screen showing the Dock: the one whose usable area is inset on
     /// the Dock's edge, else the main (menu bar) screen.
     private static func dockScreen(edge: Edge) -> NSScreen? {
-        let inset = NSScreen.screens.first { screen in
-            let f = screen.frame, v = screen.visibleFrame
-            switch edge {
-            case .bottom: return v.minY - f.minY > 8
-            case .left: return v.minX - f.minX > 8
-            case .right: return f.maxX - v.maxX > 8
-            }
-        }
-        return inset ?? NSScreen.screens.first
+        NSScreen.screens.first { reservesSpace($0, edge: edge) } ?? NSScreen.screens.first
     }
 
     /// AppKit screen rects have a bottom-left origin; window bounds from
