@@ -54,13 +54,14 @@ Starting a second copy (say, a fresh build) quits the first one.
     windows out to the screen edge by itself. A window it doesn't re-fill
     (classic Zoom in many apps) gets stretched there through Accessibility.
   - Resizing: an app reads the strip once, on the first movement of an edge
-    drag, and holds the edge to it for the rest of that drag, so hiding the
-    Dock mid-drag is too late. Instead the Dock hides the moment you press on
-    a window's Dock-facing edge (when that edge is within 400 points of the
-    Dock), a few milliseconds before that first movement, and stays hidden
-    until you let go. If a very fast grab ever beats it, the Dock hides when
-    the pointer pushes past the held edge and stays hidden after you let go,
-    so the next drag goes through.
+    drag, and holds the edge to it for the rest of that drag, even if the
+    Dock hides. So the Dock stays put while you drag, however far away you
+    started, and when the pointer pushes past the held edge into the strip,
+    ShyDock carries the edge along with the pointer through Accessibility
+    (`EdgeCarrier`). The window runs over the Dock, and the Dock hides as it
+    does. Pull back out and the edge comes with you; the Dock returns. Without
+    Accessibility the Dock still hides at that point and stays hidden after
+    you let go, so the next drag goes through.
 - It hides and shows the Dock by switching auto-hide with the Dock's own
   `CoreDockSetAutoHideEnabled` (private, the same call System Settings makes),
   so you get the normal slide animation with no Dock restart. If that call
@@ -94,7 +95,8 @@ Dock reserves as the Dock. A window near that edge hides it even if it's beyond
 the end of a short Dock. With Accessibility allowed, ShyDock reads the Dock's
 real frame and hides only when a window actually overlaps it. It re-measures
 whenever the Dock is visible, so it keeps up as apps are added or removed.
-Accessibility also lets it stretch a zoomed window past the Dock.
+Accessibility also lets it stretch a zoomed window past the Dock and carry a
+dragged edge over it.
 
 When you run ShyDock from a terminal (`./build.sh run`), macOS checks the
 terminal's Accessibility permission, not ShyDock's. Opened as an app, ShyDock
@@ -120,5 +122,7 @@ sudo rm /Library/Developer/CommandLineTools/usr/include/swift/module.modulemap
 
 - `Sources/Dock.swift`: toggles auto-hide; finds the Dock's edge and frame
 - `Sources/Intellihide.swift`: the window-overlap watcher and hide/show logic
+- `Sources/EdgeCarrier.swift`: carries a dragged window edge past the Dock
+- `Sources/WindowMover.swift`: stretches filled or zoomed windows past the Dock
 - `Sources/AppDelegate.swift`: menu bar item, settings, restoring on quit
 - `Tools/measure.sh`, `Tools/testwindow.swift`, `Tools/latency.py`: the reaction-time test

@@ -30,28 +30,38 @@ enum WindowMover {
         return frame(of: window).map { close($0, target, tolerance: 4) } ?? false
     }
 
-    private static func frame(of window: AXUIElement) -> CGRect? {
-        var posRef: CFTypeRef?
-        var sizeRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &posRef) == .success,
-              AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &sizeRef) == .success,
-              let posRef, let sizeRef
-        else { return nil }
-        var origin = CGPoint.zero
-        var size = CGSize.zero
-        AXValueGetValue(posRef as! AXValue, .cgPoint, &origin)
-        AXValueGetValue(sizeRef as! AXValue, .cgSize, &size)
+    /// A window's frame in global top-left coordinates.
+    static func frame(of window: AXUIElement) -> CGRect? {
+        guard let origin = origin(of: window), let size = size(of: window) else { return nil }
         return CGRect(origin: origin, size: size)
     }
 
-    private static func set(_ window: AXUIElement, origin: CGPoint) {
+    static func origin(of window: AXUIElement) -> CGPoint? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &ref) == .success,
+              let ref, CFGetTypeID(ref) == AXValueGetTypeID()
+        else { return nil }
+        var origin = CGPoint.zero
+        return AXValueGetValue(ref as! AXValue, .cgPoint, &origin) ? origin : nil
+    }
+
+    static func size(of window: AXUIElement) -> CGSize? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &ref) == .success,
+              let ref, CFGetTypeID(ref) == AXValueGetTypeID()
+        else { return nil }
+        var size = CGSize.zero
+        return AXValueGetValue(ref as! AXValue, .cgSize, &size) ? size : nil
+    }
+
+    static func set(_ window: AXUIElement, origin: CGPoint) {
         var origin = origin
         if let value = AXValueCreate(.cgPoint, &origin) {
             AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, value)
         }
     }
 
-    private static func set(_ window: AXUIElement, size: CGSize) {
+    static func set(_ window: AXUIElement, size: CGSize) {
         var size = size
         if let value = AXValueCreate(.cgSize, &size) {
             AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, value)

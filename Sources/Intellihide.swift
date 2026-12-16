@@ -24,12 +24,14 @@ import AppKit
 /// itself, and anything it doesn't (classic Zoom) is stretched there through
 /// Accessibility.
 ///
-/// Resizing is trickier: an app reads the strip once, on the first movement
-/// of an edge drag, and holds the edge to it for the rest of the drag. So the
-/// Dock hides the moment you press on a window's Dock-facing edge, a few
-/// milliseconds before that first movement, and stays hidden until you let
-/// go. If that race is ever lost, the Dock hides when the pointer pushes past
-/// the held edge and stays hidden after release, so the next drag goes through.
+/// Dragging an edge is trickier: the app reads the strip once, on the drag's
+/// first movement, and holds the edge there for the rest of the drag, even if
+/// the Dock hides. So when the pointer pushes past the held edge into the
+/// strip, ShyDock carries the edge along with it through Accessibility
+/// (`EdgeCarrier`), and the Dock hides as the window runs over it. Until then
+/// the Dock stays put, however far away the drag started. Without
+/// Accessibility the Dock still hides there and stays hidden after release, so
+/// the next drag goes through.
 final class Intellihide {
     enum Mode: String, CaseIterable {
         case allWindows
@@ -71,12 +73,12 @@ final class Intellihide {
     /// Windows moving within this distance of the Dock get fast checking;
     /// farther away, the active speed is quick enough to notice them coming.
     private let fastDistance: CGFloat = 400
-    /// Pressing on a Dock-facing window edge hides the Dock only when that
-    /// edge is this close to it, so resizing a window across the screen
-    /// leaves the Dock alone.
-    private let edgeGrabDistance: CGFloat = 400
-    /// How close to a window's edge (outside, inside) a press still grabs it.
-    private let edgeGrabZone: (outside: CGFloat, inside: CGFloat) = (7, 4)
+    /// How close to a window's edge (outside, inside) a press lands on it.
+    /// AppKit starts a resize from 3 points outside an edge to 2 inside.
+    private let edgeGrabZone: (outside: CGFloat, inside: CGFloat) = (4, 2)
+    /// After letting go of a carried edge, how long the window counts as
+    /// covering the Dock while its last moves land.
+    private let carryLinger = 0.3
     /// How far ahead to look when judging whether a window is heading away.
     private let leavingLookahead = 0.15
 
@@ -98,6 +100,41 @@ final class Intellihide {
     private var mouseDownAt: TimeInterval = -.infinity
     private var tracked: [CGWindowID: Tracked] = [:]
 
+    /// A press on a window's Dock-facing edge, in case the drag runs into the
+    /// Dock's strip.
+    private var grab: Grab?
+    private var grabCount = 0
+    private let carrier = EdgeCarrier()
+    /// The window whose edge was just carried, and until when it counts as
+    /// covering the Dock regardless.
+    private var carried: (id: CGWindowID, until: TimeInterval)?
+
+    private struct Grab {
+        let id: CGWindowID
+        let pid: pid_t
+        let owner: String
+        /// Tells this press's Accessibility reply from an older one's.
+        let number: Int
+        /// The facing edge's distance from the pointer at the press, along
+        /// the Dock's axis: the carried edge keeps it.
+        let offset: CGFloat
+        /// Where the opposite edge was at the press. It stays put while an
+        /// edge is dragged, and moves when the whole window does.
+        let opposite: CGFloat
+        /// ShyDock's Accessibility hold on the window, looked up at the press
+        /// so a carry can start without delay.
+        var attachment: Attachment = .none
+        /// The pointer pushed past the held edge: from then until release, the
+        /// edge goes wherever the pointer does.
+        var carrying = false
+        /// The carried edge is in the strip, so the window covers the Dock.
+        var inStrip = false
+        /// The edge couldn't be carried, so the Dock was hidden instead.
+        var claimed = false
+
+        enum Attachment { case none, pending, ready, notFound, notResizable }
+    }
+
     private struct Tracked {
         var bounds: CGRect
         var time: TimeInterval
@@ -117,9 +154,7 @@ final class Intellihide {
         /// When to check whether macOS re-filled the window after the Dock
         /// hid, and stretch it if not.
         var stretchCheckAt: TimeInterval?
-        /// Its Dock-facing edge is being dragged: keeps the Dock hidden until
-        /// the mouse button comes up.
-        var dragClaim = false
+        var pid: pid_t = 0
         var owner = ""
         /// Position in the last scan, front to back.
         var order = 0
@@ -147,9 +182,16 @@ final class Intellihide {
             matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .mouseMoved, .scrollWheel]
         ) { [weak self] event in
             guard let self else { return }
-            if event.type == .leftMouseDown {
+            switch event.type {
+            case .leftMouseDown:
                 self.mouseDownAt = Date().timeIntervalSinceReferenceDate
-                self.edgeGrab()
+                self.pressed(at: self.location(of: event))
+            case .leftMouseDragged:
+                if self.grab != nil, self.carry(to: self.location(of: event)) { self.tick() }
+            case .leftMouseUp:
+                self.released(at: self.location(of: event))
+            default:
+                break
             }
             self.markActive()
             if event.type == .leftMouseUp { self.tick() }
@@ -179,6 +221,8 @@ final class Intellihide {
         mouseMonitor = nil
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         NotificationCenter.default.removeObserver(self)
+        endGrab()
+        carried = nil
         tracked = [:]
         overlappingApps = []
         onChange?()
@@ -275,6 +319,12 @@ final class Intellihide {
             let ok = WindowMover.setFrame(pid: s.pid, from: s.from, to: s.to)
             log("stretch \(s.owner) past the Dock: \(ok ? "done" : "not possible (needs Accessibility)")")
         }
+        if let m = scan.missedGrab, let r = reserve {
+            log("carry: \(m.owner)'s edge reached the Dock without a grab")
+            endGrab()
+            beginGrab(id: m.id, pid: m.pid, owner: m.owner, bounds: m.bounds, offset: 0, reserve: r)
+            _ = carry(to: pointer())
+        }
         if scan.anyMoved {
             lastMotion = now
             if scan.movingNear { goFast() } else { markActive() }
@@ -313,25 +363,149 @@ final class Intellihide {
         }
     }
 
-    /// On mouse down: if the press is on the Dock-facing edge of the window
-    /// under the pointer, hide the Dock right now, before the app reads the
-    /// strip on the drag's first movement. Uses the last scan's windows, so it
-    /// costs no more than a few comparisons.
-    private func edgeGrab() {
-        guard isRunning, !hidden, let r = reserve else { return }
-        let m = NSEvent.mouseLocation
-        let p = CGPoint(x: m.x, y: (NSScreen.screens.first?.frame.height ?? 0) - m.y)
+    // MARK: - Dragging an edge into the Dock
+
+    /// On mouse down: note a press on the Dock-facing edge of the window under
+    /// the pointer, which may start a resize into the Dock. Nothing changes
+    /// unless the drag gets there. Uses the last scan's windows, so it costs
+    /// no more than a few comparisons.
+    private func pressed(at p: CGPoint) {
+        endGrab()
+        // A press on the Dock itself (dragging an icon) is never a window's.
+        guard isRunning, !hidden, let r = reserve, let dock = dockFrame, !inDock(p, r, dock) else { return }
         let zone = edgeGrabZone.outside
         guard let (id, entry) = tracked
             .filter({ !$0.value.closing && $0.value.alpha > 0.01 && $0.value.bounds.insetBy(dx: -zone, dy: -zone).contains(p) })
             .min(by: { $0.value.order < $1.value.order })
         else { return }
         let b = entry.bounds
-        guard r.screen.intersects(b), facingGap(b, r) < edgeGrabDistance, onFacingEdge(p, b, r) else { return }
-        tracked[id]?.dragClaim = true
-        log("edge grab: \(entry.owner), hiding before the drag starts")
-        setHidden(true, at: Date())
-        goFast()
+        guard r.screen.intersects(b), onFacingEdge(p, b, r) else { return }
+        beginGrab(id: id, pid: entry.pid, owner: entry.owner, bounds: b,
+                  offset: facingEdge(b, r) - along(p, r), reserve: r)
+    }
+
+    private func beginGrab(id: CGWindowID, pid: pid_t, owner: String, bounds: CGRect,
+                           offset: CGFloat, reserve r: Dock.Reserve) {
+        grabCount += 1
+        grab = Grab(id: id, pid: pid, owner: owner, number: grabCount, offset: offset,
+                    opposite: oppositeEdge(bounds, r))
+        if AXIsProcessTrusted() { attach(edge: r.edge) }
+    }
+
+    /// Looks up the grabbed window through Accessibility, off the main thread.
+    private func attach(edge: Dock.Edge) {
+        guard let g = grab else { return }
+        grab?.attachment = .pending
+        let number = g.number
+        carrier.attach(pid: g.pid, id: g.id, edge: edge) { [weak self] outcome in
+            guard let self, var g = self.grab, g.number == number else { return }
+            switch outcome {
+            case .ready: g.attachment = .ready
+            case .notFound: g.attachment = .notFound
+            case .notResizable: g.attachment = .notResizable
+            }
+            if outcome != .ready {
+                self.log("carry: can't move \(g.owner)'s edge (\(outcome))")
+                // The next drag event falls back, if there's anything to do.
+                g.carrying = false
+            }
+            self.grab = g
+            if g.carrying || outcome != .ready { self.tick() }
+        }
+    }
+
+    /// On each drag event after a grab: once the pointer pushes into the strip
+    /// past the edge the app is holding back, carry the edge with it, and keep
+    /// carrying it until release, in and out of the strip, so it stays exactly
+    /// with the pointer. Returns whether the Dock may need to hide or show.
+    private func carry(to p: CGPoint) -> Bool {
+        guard var g = grab, let r = reserve else { return false }
+        defer { grab = g }
+        let target = carryTarget(p, g, r)
+        let intoStrip = stripGap(target, r) < -1
+        if g.carrying {
+            carrier.move(to: target)
+            guard intoStrip != g.inStrip else { return false }
+            g.inStrip = intoStrip
+            log("carry: \(g.owner) \(intoStrip ? "back into" : "back out of") the Dock")
+            return true
+        }
+        // The app is holding the edge at the strip while the pointer goes on.
+        // (Had the whole window moved, its opposite edge would have too.)
+        guard !g.claimed, g.attachment != .notResizable, intoStrip, let b = tracked[g.id]?.bounds,
+              (-10...3).contains(facingGap(b, r)),
+              abs(oppositeEdge(b, r) - g.opposite) <= 2
+        else { return false }
+
+        let trusted = AXIsProcessTrusted()
+        if !trusted || g.attachment == .notFound {
+            // The edge can't follow. Hide the Dock anyway and keep it hidden
+            // after release, so the next drag goes through.
+            g.claimed = true
+            tracked[g.id]?.claimsDock = true
+            log("pressed: \(g.owner) resized into the Dock (\(trusted ? "window not found" : "needs Accessibility to follow the pointer"))")
+            return true
+        }
+        if g.attachment == .none {
+            grab = g
+            attach(edge: r.edge)
+            g = grab ?? g
+        }
+        g.carrying = true
+        g.inStrip = true
+        carrier.move(to: target)
+        log("carry: \(g.owner)'s edge into the Dock")
+        return true
+    }
+
+    /// On mouse up: a carried edge gets its last move, and a window left in
+    /// the strip counts as covering a moment longer while that lands.
+    private func released(at p: CGPoint) {
+        if let g = grab, g.carrying, let r = reserve {
+            let target = carryTarget(p, g, r)
+            carrier.move(to: target)
+            if stripGap(target, r) < -1 {
+                carried = (g.id, Date().timeIntervalSinceReferenceDate + carryLinger)
+            }
+            log("carry: \(g.owner) let go")
+        }
+        endGrab()
+    }
+
+    private func endGrab() {
+        if let g = grab, g.attachment != .none { carrier.detach() }
+        grab = nil
+    }
+
+    /// Where a carried edge goes: the pointer, plus the distance it had from
+    /// the edge at the press, no farther than the screen's edge.
+    private func carryTarget(_ p: CGPoint, _ g: Grab, _ r: Dock.Reserve) -> CGFloat {
+        let c = along(p, r) + g.offset
+        switch r.edge {
+        case .left: return max(r.screen.minX, c)
+        case .right: return min(r.screen.maxX, c)
+        case .bottom: return min(r.screen.maxY, c)
+        }
+    }
+
+    /// The point is on the Dock: in the strip and level with the Dock.
+    private func inDock(_ p: CGPoint, _ r: Dock.Reserve, _ dock: CGRect) -> Bool {
+        guard stripGap(along(p, r), r) < 0 else { return false }
+        switch r.edge {
+        case .left, .right: return p.y >= dock.minY && p.y <= dock.maxY
+        case .bottom: return p.x >= dock.minX && p.x <= dock.maxX
+        }
+    }
+
+    /// Where a mouse event happened, in global top-left coordinates.
+    private func location(of event: NSEvent) -> CGPoint {
+        event.cgEvent?.location ?? pointer()
+    }
+
+    /// The pointer, in global top-left coordinates.
+    private func pointer() -> CGPoint {
+        let m = NSEvent.mouseLocation
+        return CGPoint(x: m.x, y: (NSScreen.screens.first?.frame.height ?? 0) - m.y)
     }
 
     /// The point is on the window's resize edge that faces the Dock.
@@ -374,6 +548,9 @@ final class Intellihide {
         var stretch: [(pid: pid_t, owner: String, from: CGRect, to: CGRect)] = []
         /// A window is moving near the Dock and not clearly heading away.
         var lingering = false
+        /// A window whose edge is being dragged into the strip without
+        /// ShyDock having seen the press land on it.
+        var missedGrab: (id: CGWindowID, pid: pid_t, owner: String, bounds: CGRect)?
     }
 
     /// One pass over the normal windows on the current Space: which cover
@@ -385,10 +562,7 @@ final class Intellihide {
         }
         let focusedPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let mouseDown = NSEvent.pressedMouseButtons & 1 != 0
-        let mouse: CGPoint = {
-            let m = NSEvent.mouseLocation
-            return CGPoint(x: m.x, y: (NSScreen.screens.first?.frame.height ?? 0) - m.y)
-        }()
+        let mouse = pointer()
         let reserve = hidden ? nil : self.reserve
 
         var scan = Scan()
@@ -409,6 +583,7 @@ final class Intellihide {
 
             let alpha = info[kCGWindowAlpha as String] as? Double ?? 1
             var entry = track(id: id, bounds: bounds, alpha: alpha, mouseDown: mouseDown, at: time)
+            entry.pid = pid
             entry.owner = owner
             entry.order = order
             order += 1
@@ -432,21 +607,41 @@ final class Intellihide {
                 }
             }
 
+            // Filled, zoomed or tiled against the strip, by macOS rather than a
+            // drag: claim the Dock, and check a moment later whether macOS
+            // re-filled the window once the Dock hid (above). Act while the
+            // animation is still heading for the Dock, or once it settles; a
+            // window animating away from the strip (un-filling) passes through
+            // here and must not count. This comes before the overlap check,
+            // since a window stopped at the strip usually reaches the Dock's
+            // frame too, and goes by the strip as it was while the Dock showed,
+            // since the Dock may hide before the animation ends.
+            if let r = self.reserve, pressed(bounds, against: r, dock: area),
+               entry.lastProgrammaticResize > entry.handledResize,
+               time - entry.lastProgrammaticResize < 2,
+               time - entry.lastMoved >= 0.06 || facingSpeed(entry, r) > 50,
+               touchesSide(bounds, of: r) {
+                entry.handledResize = entry.lastProgrammaticResize
+                entry.claimsDock = true
+                entry.stretchCheckAt = time + 0.45
+                log("pressed: \(owner) filled against the Dock \(bounds)")
+            }
+
             let overlap = bounds.intersection(area)
             if overlap.width >= 1, overlap.height >= 1 {
                 if !scan.covering.contains(owner) { scan.covering.append(owner) }
                 continue
             }
 
-            if entry.dragClaim {
-                if mouseDown {
-                    if !scan.covering.contains(owner) { scan.covering.append(owner) }
-                    continue
-                }
-                // Let go: keep the Dock hidden only if the edge ended up at or
-                // inside the strip.
-                entry.dragClaim = false
-                if let r = self.reserve, facingGap(bounds, r) <= 3 { entry.claimsDock = true }
+            // Its edge is being carried into the Dock, or just was and the last
+            // moves are still landing.
+            if let g = grab, g.id == id, g.carrying, g.inStrip, g.attachment == .ready {
+                if !scan.covering.contains(owner) { scan.covering.append(owner) }
+                continue
+            }
+            if let c = carried, c.id == id, time < c.until {
+                if !scan.covering.contains(owner) { scan.covering.append(owner) }
+                continue
             }
 
             if entry.claimsDock, let r = self.reserve {
@@ -457,31 +652,13 @@ final class Intellihide {
                 entry.claimsDock = false
             }
 
-            if let r = reserve, pressed(bounds, against: r, dock: area) {
-                // Filled, zoomed or tiled against the strip, by macOS rather
-                // than a drag. Act while the animation is still heading for the
-                // Dock, or once it settles; a window animating away from the
-                // strip (un-filling) passes through here and must not count.
-                if entry.lastProgrammaticResize > entry.handledResize,
-                   time - entry.lastProgrammaticResize < 2,
-                   time - entry.lastMoved >= 0.06 || facingSpeed(entry, r) > 50,
-                   touchesSide(bounds, of: r) {
-                    entry.handledResize = entry.lastProgrammaticResize
-                    entry.claimsDock = true
-                    entry.stretchCheckAt = time + 0.45
-                    log("pressed: \(owner) filled against the Dock \(bounds)")
-                }
-                // Edge dragged into the strip: the pointer has gone past the
-                // window's edge, which macOS is holding back.
-                else if mouseDown, entry.lastResized >= mouseDownAt,
-                        pointer(mouse, pushesPast: bounds, against: r) {
-                    entry.claimsDock = true
-                    log("pressed: \(owner) resized into the Dock \(bounds)")
-                }
-                if entry.claimsDock {
-                    if !scan.covering.contains(owner) { scan.covering.append(owner) }
-                    continue
-                }
+            // The pointer has gone past an edge the app is holding back, and
+            // ShyDock didn't see the press land on it (an app with an unusual
+            // resize border): carry the edge from here.
+            if let r = reserve, mouseDown, grab?.id != id, entry.lastResized >= mouseDownAt,
+               pressed(bounds, against: r, dock: area),
+               pointer(mouse, pushesPast: bounds, against: r) {
+                scan.missedGrab = (id, pid, owner, bounds)
             }
 
             if time - entry.lastMoved <= settleTime, gap(bounds, area) < nearDistance {
@@ -554,6 +731,34 @@ final class Intellihide {
         case .left: return b.minX - r.boundary
         case .right: return r.boundary - b.maxX
         case .bottom: return r.boundary - b.maxY
+        }
+    }
+
+    /// A point's coordinate along the Dock's axis: x for a side Dock, y for a
+    /// bottom one.
+    private func along(_ p: CGPoint, _ r: Dock.Reserve) -> CGFloat {
+        r.edge == .bottom ? p.y : p.x
+    }
+
+    /// How far a coordinate along the Dock's axis is from the strip's inner
+    /// edge: positive when clear of the strip, negative inside it.
+    private func stripGap(_ c: CGFloat, _ r: Dock.Reserve) -> CGFloat {
+        r.edge == .left ? c - r.boundary : r.boundary - c
+    }
+
+    private func facingEdge(_ b: CGRect, _ r: Dock.Reserve) -> CGFloat {
+        switch r.edge {
+        case .left: return b.minX
+        case .right: return b.maxX
+        case .bottom: return b.maxY
+        }
+    }
+
+    private func oppositeEdge(_ b: CGRect, _ r: Dock.Reserve) -> CGFloat {
+        switch r.edge {
+        case .left: return b.maxX
+        case .right: return b.minX
+        case .bottom: return b.minY
         }
     }
 
