@@ -93,6 +93,13 @@ final class Intellihide {
     private var clearSince: Date?
     private var lastToggle = Date.distantPast
     private var lastMeasure = Date.distantPast
+    /// When the Dock was last measured in full, the window server's copy of
+    /// its rect and whether ShyDock had Accessibility then, and whether either
+    /// had just changed (so the Dock may still have been animating).
+    private var lastFullMeasure = Date.distantPast
+    private var lastServerRect: CGRect?
+    private var lastTrusted = false
+    private var measureAgain = false
     private var mouseMonitor: Any?
     private var screenFrames: [CGRect] = []
     /// The strip macOS reserves for the visible Dock, measured while shown.
@@ -175,11 +182,14 @@ final class Intellihide {
 
         markActive()
 
-        // Pointer movement and clicks anywhere mean the user is active, and a
-        // click may start a window drag. Watching mouse events from other apps
-        // needs no permission (unlike keyboard events).
+        // Clicks and drags anywhere mean the user is active, and a press may
+        // start a window drag. Watching mouse events from other apps needs no
+        // permission (unlike keyboard events). Pointer movement and scrolling
+        // also mean the user is active, but those are read once a check
+        // instead (`notePointerActivity`): as events they'd arrive up to 120
+        // times a second while the pointer moves, each waking ShyDock up.
         mouseMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .mouseMoved, .scrollWheel]
+            matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
         ) { [weak self] event in
             guard let self else { return }
             switch event.type {
@@ -244,6 +254,7 @@ final class Intellihide {
         screenFrames = frames
         log("displays changed")
         dockFrame = hidden ? Dock.estimatedFrame() : measuredFrame()
+        lastServerRect = nil
         tick()
     }
 
@@ -255,11 +266,23 @@ final class Intellihide {
         schedule(fastInterval)
     }
 
-    /// Called on every pointer move: cheap unless it changes the speed
-    /// (`schedule` does nothing when the interval is unchanged).
+    /// Called on every click and drag event: cheap unless it changes the
+    /// speed (`schedule` does nothing when the interval is unchanged).
     private func markActive() {
         activeUntil = Date().addingTimeInterval(activeLinger)
         if timerInterval != fastInterval { schedule(activeInterval) }
+    }
+
+    /// Counts pointer movement and scrolling since the last check as activity,
+    /// the same as `markActive` at the time they happened. Reading the time
+    /// since them needs no permission and costs a few microseconds.
+    private func notePointerActivity(at now: Date) {
+        let idle = min(CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .mouseMoved),
+                       CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .scrollWheel))
+        let until = now.addingTimeInterval(activeLinger - idle)
+        guard until > activeUntil else { return }
+        activeUntil = until
+        if until > now, timerInterval == quietInterval { schedule(activeInterval) }
     }
 
     private func schedule(_ interval: TimeInterval) {
@@ -276,6 +299,10 @@ final class Intellihide {
     // MARK: - Loop
 
     private var statTime: TimeInterval = 0
+    /// Time on the CPU, as opposed to waiting for the window server or the
+    /// Dock to answer.
+    private var statCPU: TimeInterval = 0
+    private var statMeasure: TimeInterval = 0
     private var statTicks = 0
     private var statStart = Date()
 
@@ -283,18 +310,29 @@ final class Intellihide {
         guard isRunning else { return }
         guard debug else { return tickBody() }
         let t = CFAbsoluteTimeGetCurrent()
+        let c = threadCPUTime()
         tickBody()
+        statCPU += threadCPUTime() - c
         statTime += CFAbsoluteTimeGetCurrent() - t
         statTicks += 1
-        if Date().timeIntervalSince(statStart) > 5 {
-            log(String(format: "stats: %d checks in 5s, %.3f ms each, busy %.2f%% of the time",
-                       statTicks, statTime / Double(statTicks) * 1000, statTime / 5 * 100))
-            statTime = 0; statTicks = 0; statStart = Date()
+        let span = Date().timeIntervalSince(statStart)
+        if span > 5 {
+            log(String(format: "stats: %d checks in %.0fs, %.3f ms each (%.3f ms on the CPU), busy %.2f%% of the time (CPU %.2f%%), measuring the Dock %.1f ms",
+                       statTicks, span, statTime / Double(statTicks) * 1000, statCPU / Double(statTicks) * 1000,
+                       statTime / span * 100, statCPU / span * 100, statMeasure * 1000))
+            statTime = 0; statCPU = 0; statMeasure = 0; statTicks = 0; statStart = Date()
         }
+    }
+
+    private func threadCPUTime() -> TimeInterval {
+        var ts = timespec()
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts)
+        return TimeInterval(ts.tv_sec) + TimeInterval(ts.tv_nsec) / 1e9
     }
 
     private func tickBody() {
         let now = Date()
+        notePointerActivity(at: now)
         // Pick up auto-hide changes made outside ShyDock (System Settings).
         if now.timeIntervalSince(lastHiddenRead) > 1 {
             hidden = Dock.autohide
@@ -302,14 +340,30 @@ final class Intellihide {
         }
 
         // Track the Dock's real size while it's visible and settled (it grows
-        // and shrinks as apps open and close).
+        // and shrinks as apps open and close). Measuring it through
+        // Accessibility wakes the Dock up, so that happens only when the
+        // window server's copy of its rect changes, which jumps straight to
+        // the new size, then once more a second later, once the Dock has
+        // finished animating there; when Accessibility is turned on or off;
+        // and every half minute in case.
         if !hidden, now.timeIntervalSince(lastToggle) > 0.7, now.timeIntervalSince(lastMeasure) > 1 {
             lastMeasure = now
-            if let frame = measuredFrame(), frame != dockFrame {
-                log("dock frame \(frame)")
-                dockFrame = frame
+            let t = CFAbsoluteTimeGetCurrent()
+            let serverRect = Dock.windowServerRect()
+            let trusted = AXIsProcessTrusted()
+            let changed = serverRect != lastServerRect || trusted != lastTrusted
+            if serverRect == nil || changed || measureAgain || now.timeIntervalSince(lastFullMeasure) > 30 {
+                measureAgain = changed
+                lastServerRect = serverRect
+                lastTrusted = trusted
+                lastFullMeasure = now
+                if let frame = measuredFrame(), frame != dockFrame {
+                    log("dock frame \(frame)")
+                    dockFrame = frame
+                }
             }
             reserve = Dock.reserve()
+            if debug { statMeasure += CFAbsoluteTimeGetCurrent() - t }
         }
         if dockFrame == nil { dockFrame = Dock.estimatedFrame() }
         guard let dockFrame else { return }
@@ -557,7 +611,9 @@ final class Intellihide {
     /// `area`, and which moved since the last pass.
     private func scanWindows(against area: CGRect, at time: TimeInterval) -> Scan {
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
-        guard let infos = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+        // Read as NSDictionary, not [String: Any]: that copies every key of
+        // every window into Swift on every check, when only a few are needed.
+        guard let infos = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [NSDictionary] else {
             return Scan()
         }
         let focusedPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
@@ -571,17 +627,17 @@ final class Intellihide {
         for info in infos {
             // Layer 0 is ordinary app windows; menus, panels, the menu bar,
             // the Dock itself and overlays live on other layers.
-            guard (info[kCGWindowLayer as String] as? Int) == 0,
-                  let id = info[kCGWindowNumber as String] as? CGWindowID,
-                  let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid != ownPID,
-                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+            guard (info[kCGWindowLayer] as? NSNumber)?.intValue == 0,
+                  let id = (info[kCGWindowNumber] as? NSNumber)?.uint32Value,
+                  let pid = (info[kCGWindowOwnerPID] as? NSNumber)?.int32Value, pid != ownPID,
+                  let boundsDict = info[kCGWindowBounds] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: boundsDict),
                   bounds.width >= 40, bounds.height >= 40
             else { continue }
-            let owner = info[kCGWindowOwnerName as String] as? String ?? "?"
+            let owner = info[kCGWindowOwnerName] as? String ?? "?"
             if owner == "Dock" || owner == "Window Server" { continue }
 
-            let alpha = info[kCGWindowAlpha as String] as? Double ?? 1
+            let alpha = (info[kCGWindowAlpha] as? NSNumber)?.doubleValue ?? 1
             var entry = track(id: id, bounds: bounds, alpha: alpha, mouseDown: mouseDown, at: time)
             entry.pid = pid
             entry.owner = owner

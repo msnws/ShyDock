@@ -38,7 +38,8 @@ Starting a second copy (say, a fresh build) quits the first one.
 - It checks at three speeds: 5 times a second when you're idle, 20 while you
   move the pointer, click, or anything changes, and every display frame
   (120 Hz) while a window is moving near the Dock. It also checks right away
-  on app switches and Space changes. Idle, that's about 0.5% of one core.
+  on app switches and Space changes. Idle, that's about 0.5% of one core, and
+  about 1% while you move the pointer.
 - **Hiding** happens the moment a window touches the Dock.
 - **Showing** happens the moment the area is clear and windows have stopped
   moving, or right away when a window is moving clearly away from the Dock. A
@@ -94,7 +95,7 @@ Without Accessibility permission, ShyDock treats the **whole edge strip** the
 Dock reserves as the Dock. A window near that edge hides it even if it's beyond
 the end of a short Dock. With Accessibility allowed, ShyDock reads the Dock's
 real frame and hides only when a window actually overlaps it. It re-measures
-whenever the Dock is visible, so it keeps up as apps are added or removed.
+whenever the Dock changes size, so it keeps up as apps are added or removed.
 Accessibility also lets it stretch a zoomed window past the Dock and carry a
 dragged edge over it.
 

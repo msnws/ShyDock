@@ -58,6 +58,38 @@ enum Dock {
 
     // MARK: - Geometry
 
+    private typealias MainConnectionFn = @convention(c) () -> Int32
+    private typealias GetDockRectFn = @convention(c) (Int32, UnsafeMutablePointer<CGRect>, UnsafeMutablePointer<Int32>) -> Int32
+
+    private static let skyLight = dlopen(
+        "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
+
+    private static let windowServerConnection: Int32? = {
+        guard let sym = dlsym(skyLight, "SLSMainConnectionID") else { return nil }
+        return unsafeBitCast(sym, to: MainConnectionFn.self)()
+    }()
+
+    private static let getDockRect: GetDockRectFn? = {
+        guard let sym = dlsym(skyLight, "SLSGetDockRectWithReason") else { return nil }
+        return unsafeBitCast(sym, to: GetDockRectFn.self)
+    }()
+
+    /// The window server's copy of the Dock's rect, read through SkyLight
+    /// (private). The Dock updates it whenever it changes size or place, so
+    /// reading it is a cheap way to notice that without asking the Dock,
+    /// which wakes the Dock up. Its size is zero while the Dock is hidden;
+    /// nil if the call isn't there.
+    ///
+    /// Read only, never written: writing it from another process leaves the
+    /// Dock out of step with the window server until the Dock restarts.
+    static func windowServerRect() -> CGRect? {
+        guard let getDockRect, let windowServerConnection else { return nil }
+        var rect = CGRect.zero
+        var reason: Int32 = 0
+        guard getDockRect(windowServerConnection, &rect, &reason) == 0 else { return nil }
+        return rect
+    }
+
     /// The Dock's frame from the Accessibility API, in global top-left
     /// coordinates (the same space as CGWindowList bounds). Needs the
     /// Accessibility permission. Only meaningful while the Dock is shown.
