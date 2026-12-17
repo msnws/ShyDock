@@ -178,7 +178,7 @@ final class Intellihide {
         screenFrames = NSScreen.screens.map(\.frame)
         if !hidden { reserve = Dock.reserve() }
         dockFrame = hidden ? Dock.estimatedFrame() : measuredFrame()
-        log("start: dock frame \(String(describing: dockFrame)), edge \(Dock.edge)")
+        log("start: dock frame \(String(describing: dockFrame)), edge \(Dock.edge), accessibility \(AXIsProcessTrusted() ? "on" : "off")")
 
         markActive()
 

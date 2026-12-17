@@ -11,6 +11,7 @@ its edge while it's hidden.
 ./build.sh            # builds build/ShyDock.app
 ./build.sh run        # builds and runs it here, logging each hide/show
 ./build.sh install    # copies it to /Applications (or ~/Applications) and opens it
+./build.sh cert       # once: a signing certificate, so Accessibility survives rebuilds
 ```
 
 Only the Xcode Command Line Tools are needed. No Xcode project.
@@ -103,10 +104,25 @@ When you run ShyDock from a terminal (`./build.sh run`), macOS checks the
 terminal's Accessibility permission, not ShyDock's. Opened as an app, ShyDock
 needs its own.
 
-The build is signed ad-hoc unless you have an Apple Development or Developer ID
-certificate (or set `SIGN_IDENTITY`). With ad-hoc signing macOS treats each
-rebuild as a new app, so you'll need to allow Accessibility again after
-rebuilding.
+macOS ties the permission to whatever signed the app. A build signed ad-hoc
+counts as a new app every time, so you'd have to allow Accessibility again
+after each rebuild. Run `./build.sh cert` once to avoid that. It adds a
+self-signed certificate, "ShyDock Local Signing", to your login keychain, and
+from then on every build signs with it and keeps the permission. Then allow
+Accessibility one last time: remove the old ShyDock entry with −, and add the
+app with +.
+
+- The certificate isn't trusted system-wide, and doesn't need to be. Its
+  private key can't be exported.
+- macOS asks once for your login password so codesign can use the key. Click
+  **Always Allow**: Allow, or pressing Return, lasts only one signing.
+- As with any signing certificate on your Mac, a program running as you could
+  use it through codesign, sign itself as ShyDock, and get its permission.
+- To remove it: `security delete-identity -c "ShyDock Local Signing"`.
+
+Builds sign with `SIGN_IDENTITY` if it's set, then this certificate, then an
+Apple Development or Developer ID certificate if you have one, and ad-hoc
+otherwise.
 
 ## If Swift builds fail with "redefinition of module 'SwiftBridging'"
 
